@@ -13,3 +13,7 @@ export VLLM_CACHE_ROOT=$SMOLDAM_DATA/cache/vllm
 export TRITON_CACHE_DIR=$SMOLDAM_DATA/cache/triton
 export TORCHINDUCTOR_CACHE_DIR=$SMOLDAM_DATA/cache/inductor
 export TORCH_EXTENSIONS_DIR=$SMOLDAM_DATA/cache/torch_extensions
+# flashinfer JIT cache defaults to ~/.cache (root disk, full); vLLM usage stats also write under ~
+export FLASHINFER_WORKSPACE_BASE=$SMOLDAM_DATA/cache
+export VLLM_NO_USAGE_STATS=1
+export DO_NOT_TRACK=1
