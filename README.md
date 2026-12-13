@@ -23,7 +23,7 @@ configs/     experiment configs
 ```
 
 Data, the HF cache, checkpoints and logs live outside the repo, in `/mnt/ravindu/rvk_HDD/SmolDAM`
-(elgin's root disk is full). Run `source env.sh` from the repo root first. GPUs: 2 and 0 (GPU 1 is faulty).
+(elgin's root disk is full). The repo itself is `/mnt/ravindu/rvk_HDD/SmolDAM/code`, linked from `~/Piumal/lora/SmolDAM`. Run `source env.sh` from the repo root first. GPUs: 2 and 0 (GPU 1 is faulty).
 
 ## Data
 
