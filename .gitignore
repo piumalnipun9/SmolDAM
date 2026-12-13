@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.ipynb_checkpoints/
+# data, weights and runs live on the HDD ($SMOLDAM_DATA), never in the repo
+data/
+runs/
+logs/
+*.pt
+*.safetensors
