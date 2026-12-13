@@ -39,6 +39,10 @@ else:
     sample = rng.sample(text, 15) + rng.sample(plain, 35)
     rng.shuffle(sample)
     json.dump(sample, open(sample_path, "w"), indent=1)
+# SMOLDAM_PICK="4,10,34" runs only those rows (1-based) of the sample; SMOLDAM_TAG names the outputs
+if os.environ.get("SMOLDAM_PICK"):
+    sample = [sample[int(i) - 1] for i in os.environ["SMOLDAM_PICK"].split(",")]
+TAG = os.environ.get("SMOLDAM_TAG", "")
 
 results = {}
 for model in sys.argv[1:]:
@@ -54,16 +58,18 @@ for model in sys.argv[1:]:
         short = clean(o.outputs[0].text)
         rows.append({"id": s["id"], "short": short, "reject": check(short, s["category"], s["caption"])})
     results[model] = rows
-    tag = model.split("/")[-1]
+    tag = model.split("/")[-1] + TAG
     with open(f"{OUT}/{tag}.jsonl", "w") as f:
         f.writelines(json.dumps(r) + "\n" for r in rows)
-    print(f"{tag}: {len(rows)} in {dt:.1f}s, rejected {sum(r['reject'] is not None for r in rows)}", flush=True)
+    nw = sorted(len(r["short"].split()) for r in rows)
+    print(f"{tag}: {len(rows)} in {dt:.1f}s, rejected {sum(r['reject'] is not None for r in rows)}, "
+          f"words mean {sum(nw) / len(nw):.1f} median {nw[len(nw) // 2]}", flush=True)
     del llm
     gc.collect()
     torch.cuda.empty_cache()
 
 names = [m.split("/")[-1] for m in results]
-with open(f"{OUT}/compare.md", "w") as f:
+with open(f"{OUT}/compare{TAG}.md", "w") as f:
     f.write("| # | category | long caption | " + " | ".join(names) + " |\n|" + "---|" * (3 + len(names)) + "\n")
     for i, s in enumerate(sample):
         cells = []
@@ -71,4 +77,4 @@ with open(f"{OUT}/compare.md", "w") as f:
             r = results[m][i]
             cells.append(r["short"].replace("|", "/") + (f" **[{r['reject']}]**" if r["reject"] else ""))
         f.write(f"| {i + 1} | {s['category']} | {s['caption'].replace('|', '/')} | " + " | ".join(cells) + " |\n")
-print(f"wrote {OUT}/compare.md")
+print(f"wrote {OUT}/compare{TAG}.md")

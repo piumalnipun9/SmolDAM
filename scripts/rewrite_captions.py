@@ -3,7 +3,7 @@
 Reads  $SMOLDAM_DATA/data/ann/dam_<subset>.jsonl
 Writes $SMOLDAM_DATA/data/ann/short_<subset>.jsonl  {"id", "short", "reject"}  (reject = None if the target passed)
 
-Usage: python scripts/rewrite_captions.py COCOStuff [--limit 200] [--model Qwen/Qwen2.5-7B-Instruct-AWQ]
+Usage: python scripts/rewrite_captions.py COCOStuff [--limit 200] [--model Qwen/Qwen3-8B-AWQ]
 """
 import argparse
 import json
@@ -17,15 +17,16 @@ from smoldam.paths import DATA
 
 ap = argparse.ArgumentParser()
 ap.add_argument("subsets", nargs="+")
-ap.add_argument("--model", default="Qwen/Qwen2.5-7B-Instruct-AWQ")
+ap.add_argument("--model", default="Qwen/Qwen3-8B-AWQ")
 ap.add_argument("--limit", type=int, default=0, help="only the first N objects (for a quality check)")
 ap.add_argument("--chunk", type=int, default=4096)
 ap.add_argument("--suffix", default="")
 a = ap.parse_args()
 
-llm = LLM(a.model, dtype="half", max_model_len=2048, gpu_memory_utilization=0.88, enable_prefix_caching=True)
+llm = LLM(a.model, dtype="half", max_model_len=2048, gpu_memory_utilization=float(os.environ.get("SMOLDAM_VLLM_MEM", "0.85")), enable_prefix_caching=True)
 greedy = SamplingParams(temperature=0, max_tokens=32)
 retry = SamplingParams(temperature=0.7, top_p=0.9, max_tokens=32, seed=0)
+kw = {"chat_template_kwargs": {"enable_thinking": False}} if "Qwen3" in a.model else {}  # no <think> block
 
 for subset in a.subsets:
     rows = [json.loads(l) for l in open(f"{DATA}/ann/dam_{subset}.jsonl")]
@@ -41,11 +42,11 @@ for subset in a.subsets:
     with open(out_path, "a") as f:
         for i in range(0, len(rows), a.chunk):
             part = rows[i:i + a.chunk]
-            outs = [clean(o.outputs[0].text) for o in llm.chat([messages(r["category"], r["caption_long"]) for r in part], greedy, use_tqdm=False)]
+            outs = [clean(o.outputs[0].text) for o in llm.chat([messages(r["category"], r["caption_long"]) for r in part], greedy, use_tqdm=False, **kw)]
             rej = [check(o, r["category"], r["caption_long"]) for o, r in zip(outs, part)]
             bad = [j for j, x in enumerate(rej) if x]
             if bad:  # one sampled retry for rejected outputs
-                again = llm.chat([messages(part[j]["category"], part[j]["caption_long"]) for j in bad], retry, use_tqdm=False)
+                again = llm.chat([messages(part[j]["category"], part[j]["caption_long"]) for j in bad], retry, use_tqdm=False, **kw)
                 for j, o in zip(bad, again):
                     o = clean(o.outputs[0].text)
                     r2 = check(o, part[j]["category"], part[j]["caption_long"])
