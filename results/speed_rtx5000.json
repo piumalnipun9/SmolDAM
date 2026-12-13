@@ -1,0 +1,107 @@
+{
+ "gpu": "Quadro RTX 5000",
+ "encoders": {
+  "smolvlm_siglip_b16_512/bs1": {
+   "ms_per_batch": 9.135549794882536,
+   "ms_per_crop": 9.135549794882536,
+   "params_M": 86.433024
+  },
+  "smolvlm_siglip_b16_512/bs4": {
+   "ms_per_batch": 25.4101499915123,
+   "ms_per_crop": 6.352537497878075,
+   "params_M": 86.433024
+  },
+  "smolvlm_siglip_b16_512/bs16": {
+   "ms_per_batch": 101.33764368947595,
+   "ms_per_crop": 6.333602730592247,
+   "params_M": 86.433024
+  },
+  "smolvlm_siglip_b16_512/bs64": {
+   "ms_per_batch": 411.54126320034266,
+   "ms_per_crop": 6.430332237505354,
+   "params_M": 86.433024
+  },
+  "siglip_so400m_384/bs1": {
+   "ms_per_batch": 23.731959308497608,
+   "ms_per_crop": 23.731959308497608,
+   "params_M": 428.2256
+  },
+  "siglip_so400m_384/bs4": {
+   "ms_per_batch": 82.57878359872848,
+   "ms_per_crop": 20.64469589968212,
+   "params_M": 428.2256
+  },
+  "siglip_so400m_384/bs16": {
+   "ms_per_batch": 311.075510783121,
+   "ms_per_crop": 19.442219423945062,
+   "params_M": 428.2256
+  },
+  "siglip_so400m_384/bs64": {
+   "ms_per_batch": 1263.8271215837449,
+   "ms_per_crop": 19.747298774746014,
+   "params_M": 428.2256
+  }
+ },
+ "caption": {
+  "SmolVLM-256M-Instruct/K1/bs1": {
+   "s_per_batch": 0.7551338079851121,
+   "ms_per_object": 755.1338079851121,
+   "prompt_tokens": 80
+  },
+  "SmolVLM-256M-Instruct/K1/bs8": {
+   "s_per_batch": 0.7619657656177878,
+   "ms_per_object": 95.24572070222348,
+   "prompt_tokens": 80
+  },
+  "SmolVLM-256M-Instruct/K1/bs16": {
+   "s_per_batch": 0.8539174154400826,
+   "ms_per_object": 53.36983846500516,
+   "prompt_tokens": 80
+  },
+  "SmolVLM-256M-Instruct/K4/bs1": {
+   "s_per_batch": 0.6941494429949671,
+   "ms_per_object": 694.1494429949671,
+   "prompt_tokens": 281
+  },
+  "SmolVLM-256M-Instruct/K4/bs8": {
+   "s_per_batch": 0.9307189031969756,
+   "ms_per_object": 116.33986289962195,
+   "prompt_tokens": 281
+  },
+  "SmolVLM-256M-Instruct/K4/bs16": {
+   "s_per_batch": 1.2015416180249303,
+   "ms_per_object": 75.09635112655815,
+   "prompt_tokens": 281
+  },
+  "SmolVLM-500M-Instruct/K1/bs1": {
+   "s_per_batch": 0.7298006345983594,
+   "ms_per_object": 729.8006345983595,
+   "prompt_tokens": 80
+  },
+  "SmolVLM-500M-Instruct/K1/bs8": {
+   "s_per_batch": 0.8100857200101018,
+   "ms_per_object": 101.26071500126272,
+   "prompt_tokens": 80
+  },
+  "SmolVLM-500M-Instruct/K1/bs16": {
+   "s_per_batch": 0.9044622430112212,
+   "ms_per_object": 56.52889018820133,
+   "prompt_tokens": 80
+  },
+  "SmolVLM-500M-Instruct/K4/bs1": {
+   "s_per_batch": 0.7287756322417408,
+   "ms_per_object": 728.7756322417408,
+   "prompt_tokens": 281
+  },
+  "SmolVLM-500M-Instruct/K4/bs8": {
+   "s_per_batch": 1.0017991987988353,
+   "ms_per_object": 125.22489984985441,
+   "prompt_tokens": 281
+  },
+  "SmolVLM-500M-Instruct/K4/bs16": {
+   "s_per_batch": 1.3184282777830958,
+   "ms_per_object": 82.40176736144349,
+   "prompt_tokens": 281
+  }
+ }
+}

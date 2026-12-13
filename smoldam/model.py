@@ -1,0 +1,174 @@
+"""SmolDAM model: SmolVLM parts + Describe-Anything-style mask conditioning.
+
+    views (focal crop + full frame, each 512x512, each with the object's mask)
+      -> frozen SigLIP tower (SmolVLM's B/16-512)              [N, 1024, 768]
+      -> mask fusion (see below)
+      -> SmolVLM connector: pixel shuffle x4 + linear             [N, 64, 576]
+      -> + view-type embedding (focal / full)
+      -> SmolLM2 decoder (LoRA) -> short caption
+
+Mask fusion options (`fusion`):
+  late   mask added AFTER the frozen encoder: each of the 32x32 patch tokens gets MLP(mask fraction, edge) added,
+         last layer zero-initialised. The encoder output stays plain SigLIP, so the tracker can share it,
+         and no gradient goes through the encoder (cheap to train).
+  early  DAM style: a zero-initialised conv on the mask is added to the patch embeddings, so the encoder itself sees
+         the mask. Gradients go through the frozen encoder (more memory) and its output depends on the mask.
+  none   no mask (baseline; the focal crop alone says which object is meant).
+"""
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import AutoModelForImageTextToText, AutoTokenizer
+
+BASE = "HuggingFaceTB/SmolVLM-256M-Instruct"
+PROMPT = "Describe the marked object in a few words."
+
+
+class LateMask(nn.Module):
+    """Patch-level mask features -> additive offsets for the encoder's patch tokens."""
+
+    def __init__(self, dim: int, patch: int):
+        super().__init__()
+        self.patch = patch
+        self.mlp = nn.Sequential(nn.Linear(2, dim), nn.GELU(), nn.Linear(dim, dim))
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
+    def forward(self, tokens, masks):
+        frac = F.avg_pool2d(masks[:, None].float(), self.patch).flatten(1)        # [N, P] share of patch inside mask
+        feat = torch.stack([frac, 4 * frac * (1 - frac)], -1)                     # inside, on the edge
+        return tokens + self.mlp(feat.to(self.mlp[0].weight.dtype)).to(tokens.dtype)
+
+
+class SmolDAM(nn.Module):
+    def __init__(self, base: str = BASE, fusion: str = "late", lora_r: int = 32, lora_alpha: int = 64,
+                 dtype=torch.float16):
+        super().__init__()
+        vlm = AutoModelForImageTextToText.from_pretrained(base, dtype=torch.float32)
+        self.tok = AutoTokenizer.from_pretrained(base)
+        self.fusion = fusion
+        vc = vlm.config.vision_config
+        self.patch, self.img = vc.patch_size, vc.image_size
+        self.vision = vlm.model.vision_model.to(dtype).eval().requires_grad_(False)
+        self.connector = vlm.model.connector                                       # trained (fp32 master)
+        self.lm = vlm.model.text_model
+        self.lm_head = vlm.lm_head
+        d_vis, d_txt = vc.hidden_size, vlm.config.text_config.hidden_size
+        self.view_emb = nn.Embedding(2, d_txt)
+        nn.init.zeros_(self.view_emb.weight)
+        if fusion == "late":
+            self.mask = LateMask(d_vis, self.patch)
+        elif fusion == "early":
+            self.mask = nn.Conv2d(1, d_vis, self.patch, self.patch)
+            nn.init.zeros_(self.mask.weight)
+            nn.init.zeros_(self.mask.bias)
+            self._pending_mask = None
+            self.vision.embeddings.patch_embedding.register_forward_hook(self._early_hook)
+        elif fusion != "none":
+            raise ValueError(fusion)
+
+        self.lm.requires_grad_(False)
+        self.lm_head.requires_grad_(False)
+        if lora_r:
+            from peft import LoraConfig, get_peft_model
+            cfg = LoraConfig(r=lora_r, lora_alpha=lora_alpha, lora_dropout=0.05, use_dora=False,
+                             target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"])
+            self.lm = get_peft_model(self.lm, cfg)
+        self.lm.to(dtype)
+        for p in self.lm.parameters():   # LoRA weights train in fp32
+            if p.requires_grad:
+                p.data = p.data.float()
+        self.lm_head.to(dtype)
+
+        # chat frame around the image tokens, same template SmolVLM-Instruct was tuned on
+        self.pre_ids = self.tok("<|im_start|>User:", add_special_tokens=False).input_ids
+        self.post_ids = self.tok(f"{PROMPT}<end_of_utterance>\nAssistant:", add_special_tokens=False).input_ids
+        self.open_ids = self.tok("<fake_token_around_image><global-img>", add_special_tokens=False).input_ids
+        self.close_ids = self.tok("<fake_token_around_image>", add_special_tokens=False).input_ids
+        self.eos_id = self.tok.convert_tokens_to_ids("<end_of_utterance>")
+
+    # ---- vision -------------------------------------------------------------------------------------------------
+    def _early_hook(self, module, inp, out):
+        m = self._pending_mask
+        return out if m is None else out + self.mask(m[:, None].to(self.mask.weight.dtype)).to(out.dtype)
+
+    def encode(self, pixels: torch.Tensor, masks: torch.Tensor) -> torch.Tensor:
+        """pixels [B, V, 3, S, S] (SigLIP-normalised), masks [B, V, S, S] in {0,1} -> visual tokens [B, V, 64, D]."""
+        B, V = pixels.shape[:2]
+        px, mk = pixels.flatten(0, 1), masks.flatten(0, 1)
+        if self.fusion == "early":
+            self._pending_mask = mk
+            tokens = self.vision(pixel_values=px.to(next(self.vision.parameters()).dtype)).last_hidden_state
+            self._pending_mask = None
+        else:
+            with torch.no_grad():
+                tokens = self.vision(pixel_values=px.to(next(self.vision.parameters()).dtype)).last_hidden_state
+            if self.fusion == "late":
+                tokens = self.mask(tokens, mk)
+        vis = self.connector(tokens.float())                                    # [B*V, 64, D]
+        vis = vis + self.view_emb(torch.arange(V, device=vis.device).clamp(max=1)).repeat(B, 1)[:, None]
+        return vis.view(B, V, vis.shape[1], -1)
+
+    # ---- text -----------------------------------------------------------------------------------------------------
+    def _embed(self, ids):
+        return self.lm.get_input_embeddings()(ids)
+
+    def build(self, vis, targets: list[str] | None):
+        """Sequence = pre + per view (<fake><global-img> 64 tokens <fake>) + post (+ target + eos).
+        Returns embeds, attention mask, labels."""
+        B, V, dev = vis.shape[0], vis.shape[1], vis.device
+        tgt = [self.tok(" " + t, add_special_tokens=False).input_ids + [self.eos_id] for t in targets] if targets else [[]] * B
+        L = max(map(len, tgt))
+        pre = self._embed(torch.tensor(self.pre_ids, device=dev))[None].expand(B, -1, -1)
+        post = self._embed(torch.tensor(self.post_ids, device=dev))[None].expand(B, -1, -1)
+        op = self._embed(torch.tensor(self.open_ids, device=dev))[None].expand(B, -1, -1)
+        cl = self._embed(torch.tensor(self.close_ids, device=dev))[None].expand(B, -1, -1)
+        parts = [pre]
+        for v in range(V):
+            parts += [op, vis[:, v].to(pre.dtype), cl]
+        parts.append(post)
+        n_ctx = sum(x.shape[1] for x in parts)
+        att = torch.ones(B, n_ctx + L, dtype=torch.long, device=dev)
+        labels = None
+        if targets:
+            ids = torch.full((B, L), self.tok.pad_token_id or 0, device=dev)
+            labels = torch.full((B, n_ctx + L), -100, device=dev)
+            for i, t in enumerate(tgt):                                          # right padding
+                ids[i, :len(t)] = torch.tensor(t, device=dev)
+                labels[i, n_ctx:n_ctx + len(t)] = ids[i, :len(t)]
+                att[i, n_ctx + len(t):] = 0
+            parts.append(self._embed(ids))
+        return torch.cat(parts, 1), att, labels
+
+    def forward(self, pixels, masks, targets: list[str]):
+        vis = self.encode(pixels, masks)
+        emb, att, labels = self.build(vis, targets)
+        h = self.lm(inputs_embeds=emb, attention_mask=att).last_hidden_state
+        logits = self.lm_head(h[:, :-1]).float()
+        return F.cross_entropy(logits.flatten(0, 1), labels[:, 1:].flatten(), ignore_index=-100)
+
+    @torch.no_grad()
+    def generate(self, pixels, masks, max_new_tokens: int = 24) -> list[str]:
+        """Greedy decoding with a KV cache."""
+        vis = self.encode(pixels, masks)
+        emb, att, _ = self.build(vis, None)
+        out = self.lm(inputs_embeds=emb, attention_mask=att, use_cache=True)
+        past, B = out.past_key_values, emb.shape[0]
+        nxt = self.lm_head(out.last_hidden_state[:, -1]).argmax(-1)
+        gen, done = [nxt], nxt == self.eos_id
+        for _ in range(max_new_tokens - 1):
+            att = torch.cat([att, torch.ones(B, 1, dtype=att.dtype, device=att.device)], 1)
+            out = self.lm(inputs_embeds=self._embed(nxt[:, None]), attention_mask=att, past_key_values=past, use_cache=True)
+            past = out.past_key_values
+            nxt = self.lm_head(out.last_hidden_state[:, -1]).argmax(-1)
+            gen.append(nxt)
+            done |= nxt == self.eos_id
+            if done.all():
+                break
+        seq = torch.stack(gen, 1).tolist()
+        return [self.tok.decode(s[:s.index(self.eos_id)] if self.eos_id in s else s).strip() for s in seq]
+
+    def trainable(self):
+        return [p for p in self.parameters() if p.requires_grad]
