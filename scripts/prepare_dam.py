@@ -69,6 +69,9 @@ def prepare(subset, max_side, workers, delete_raw):
                 print(f"  {i + 1}/{len(tars)} tars, {len(sizes)} images", flush=True)
 
     missing = [k for k in ann if k not in sizes]
+    # ann_id is unique per subset in most DAM subsets, but Mapillary numbers objects per image: add the image id
+    ann_ids = [a["ann_id"] for objs in ann.values() for a in objs]
+    per_image = len(set(ann_ids)) < len(ann_ids)
     n = 0
     with open(f"{DATA}/ann/dam_{subset}.jsonl.part", "w") as f:
         for img_id, objs in ann.items():
@@ -77,7 +80,7 @@ def prepare(subset, max_side, workers, delete_raw):
             orig, saved = sizes[img_id]
             for a in objs:
                 f.write(json.dumps({
-                    "id": f"{subset}/{a['ann_id']}", "subset": subset,
+                    "id": f"{subset}/{img_id}_{a['ann_id']}" if per_image else f"{subset}/{a['ann_id']}", "subset": subset,
                     "image": f"images/dam/{subset}/{img_id}.jpg",
                     "orig_hw": list(orig), "saved_hw": list(saved),
                     "category": a["category"], "caption_long": a["caption"], "mask_rle": a["mask_rle"],
