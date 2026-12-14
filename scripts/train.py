@@ -1,6 +1,6 @@
 """Train SmolDAM on short object captions.
 
-python scripts/train.py --name late_r32 --fusion late --subsets COCOStuff LVIS OpenImages SAM [--steps 20000]
+python scripts/train.py --name late_r32 --fusion late [--subsets COCOStuff LVIS OpenImages SAM Mapillary] [--steps 20000] [--resume]
 
 Saves only the trained weights (mask fusion, connector, view embedding, LoRA) to $SMOLDAM_DATA/runs/<name>/.
 Every --eval-every steps: val loss and greedy captions on --eval-n val objects (written to preds_<step>.jsonl).
@@ -22,7 +22,7 @@ from smoldam.paths import RUNS
 ap = argparse.ArgumentParser()
 ap.add_argument("--name", required=True)
 ap.add_argument("--fusion", default="late", choices=["late", "early", "none"])
-ap.add_argument("--subsets", nargs="+", default=["COCOStuff", "LVIS", "OpenImages", "SAM"])
+ap.add_argument("--subsets", nargs="+", default=["COCOStuff", "LVIS", "OpenImages", "SAM", "Mapillary"])
 ap.add_argument("--base", default="HuggingFaceTB/SmolVLM-256M-Instruct")
 ap.add_argument("--lora-r", type=int, default=32)
 ap.add_argument("--no-full-view", action="store_true", help="focal crop only")
@@ -35,6 +35,7 @@ ap.add_argument("--eval-every", type=int, default=2000)
 ap.add_argument("--eval-n", type=int, default=500)
 ap.add_argument("--workers", type=int, default=8)
 ap.add_argument("--seed", type=int, default=0)
+ap.add_argument("--resume", action="store_true", help="continue from <run>/last.pt if it exists")
 ap.add_argument("--short-suffix", default="", help="read short_<subset><suffix>.jsonl targets")
 a = ap.parse_args()
 
@@ -74,6 +75,13 @@ def save(tag):
     torch.save(sd, f"{out}/weights_{tag}.pt")
 
 
+def save_last(step):  # everything needed to resume; overwritten at every eval
+    sd = {n: p.detach().cpu() for n, p in model.named_parameters() if p.requires_grad}
+    torch.save({"weights": sd, "opt": opt.state_dict(), "scaler": scaler.state_dict(), "step": step},
+               f"{out}/last.pt.tmp")
+    os.replace(f"{out}/last.pt.tmp", f"{out}/last.pt")
+
+
 @torch.no_grad()
 def evaluate(step):
     model.eval()
@@ -94,6 +102,14 @@ def evaluate(step):
 
 log = open(f"{out}/log.jsonl", "a")
 step, t0, run_loss = 0, time.time(), 0.0
+if a.resume and os.path.exists(f"{out}/last.pt"):
+    ck = torch.load(f"{out}/last.pt", map_location="cpu")
+    missing = model.load_state_dict(ck["weights"], strict=False)
+    assert not missing.unexpected_keys, missing.unexpected_keys
+    opt.load_state_dict(ck["opt"])
+    scaler.load_state_dict(ck["scaler"])
+    step = ck["step"]
+    print(f"resumed from step {step}", flush=True)
 model.train()
 model.vision.eval()
 while step < a.steps:
@@ -122,6 +138,7 @@ while step < a.steps:
             print(json.dumps(rec), flush=True)
             log.write(json.dumps(rec) + "\n"); log.flush()
             save(step)
+            save_last(step)
             t0 = time.time()
         if step >= a.steps:
             break
