@@ -23,10 +23,17 @@ ap.add_argument("--chunk", type=int, default=4096)
 ap.add_argument("--suffix", default="")
 a = ap.parse_args()
 
-llm = LLM(a.model, dtype="half", max_model_len=2048, gpu_memory_utilization=float(os.environ.get("SMOLDAM_VLLM_MEM", "0.85")), enable_prefix_caching=True)
+llm = LLM(a.model, dtype="half", max_model_len=4096, gpu_memory_utilization=float(os.environ.get("SMOLDAM_VLLM_MEM", "0.85")), enable_prefix_caching=True)
 greedy = SamplingParams(temperature=0, max_tokens=32)
 retry = SamplingParams(temperature=0.7, top_p=0.9, max_tokens=32, seed=0)
 kw = {"chat_template_kwargs": {"enable_thinking": False}} if "Qwen3" in a.model else {}  # no <think> block
+
+MAX_WORDS = 300  # a few captions are very long (one SAM caption overflowed a 2048-token context); the opening carries the object
+
+
+def cap(r):
+    return " ".join(r["caption_long"].split()[:MAX_WORDS])
+
 
 for subset in a.subsets:
     rows = [json.loads(l) for l in open(f"{DATA}/ann/dam_{subset}.jsonl")]
@@ -42,11 +49,11 @@ for subset in a.subsets:
     with open(out_path, "a") as f:
         for i in range(0, len(rows), a.chunk):
             part = rows[i:i + a.chunk]
-            outs = [clean(o.outputs[0].text) for o in llm.chat([messages(r["category"], r["caption_long"]) for r in part], greedy, use_tqdm=False, **kw)]
+            outs = [clean(o.outputs[0].text) for o in llm.chat([messages(r["category"], cap(r)) for r in part], greedy, use_tqdm=False, **kw)]
             rej = [check(o, r["category"], r["caption_long"]) for o, r in zip(outs, part)]
             bad = [j for j, x in enumerate(rej) if x]
             if bad:  # one sampled retry for rejected outputs
-                again = llm.chat([messages(part[j]["category"], part[j]["caption_long"]) for j in bad], retry, use_tqdm=False, **kw)
+                again = llm.chat([messages(part[j]["category"], cap(part[j])) for j in bad], retry, use_tqdm=False, **kw)
                 for j, o in zip(bad, again):
                     o = clean(o.outputs[0].text)
                     r2 = check(o, part[j]["category"], part[j]["caption_long"])
