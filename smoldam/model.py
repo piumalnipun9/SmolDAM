@@ -43,10 +43,35 @@ class LateMask(nn.Module):
         return tokens + self.mlp(feat.to(self.mlp[0].weight.dtype)).to(tokens.dtype)
 
 
+class LateCrossAttention(nn.Module):
+    """Crop tokens look up context in the full-frame tokens, after the frozen encoder (DAM does this inside the
+    encoder). Both gates start at zero, so training starts from the crop-only model."""
+
+    def __init__(self, dim: int, heads: int = 12, ffn: int = 2):
+        super().__init__()
+        self.heads = heads
+        self.nq, self.nk, self.nf = nn.LayerNorm(dim), nn.LayerNorm(dim), nn.LayerNorm(dim)
+        self.q, self.kv, self.o = nn.Linear(dim, dim), nn.Linear(dim, 2 * dim), nn.Linear(dim, dim)
+        self.ffn = nn.Sequential(nn.Linear(dim, ffn * dim), nn.GELU(), nn.Linear(ffn * dim, dim))
+        self.gate_attn, self.gate_ffn = nn.Parameter(torch.zeros(1)), nn.Parameter(torch.zeros(1))
+
+    def forward(self, x, ctx):
+        split = lambda t: t.unflatten(-1, (self.heads, -1)).transpose(1, 2)
+        k, v = self.kv(self.nk(ctx)).chunk(2, -1)
+        h = F.scaled_dot_product_attention(split(self.q(self.nq(x))), split(k), split(v))
+        x = x + self.gate_attn.tanh() * self.o(h.transpose(1, 2).flatten(2))
+        return x + self.gate_ffn.tanh() * self.ffn(self.nf(x))
+
+
 class SmolDAM(nn.Module):
     def __init__(self, base: str = BASE, fusion: str = "late", lora_r: int = 32, lora_alpha: int = 64,
-                 dtype=torch.float16):
+                 dtype=torch.float16, context: str = "concat", xattn_layers: int = 2):
+        """context: how the full frame reaches the decoder. concat = its own 64 tokens after the crop's;
+        xattn = only the crop's 64 tokens, which first cross-attend to the full frame."""
         super().__init__()
+        if context not in ("concat", "xattn"):
+            raise ValueError(context)
+        self.context = context
         vlm = AutoModelForImageTextToText.from_pretrained(base, dtype=torch.float32)
         self.tok = AutoTokenizer.from_pretrained(base)
         self.fusion = fusion
@@ -59,6 +84,8 @@ class SmolDAM(nn.Module):
         d_vis, d_txt = vc.hidden_size, vlm.config.text_config.hidden_size
         self.view_emb = nn.Embedding(2, d_txt)
         nn.init.zeros_(self.view_emb.weight)
+        if context == "xattn":
+            self.xattn = nn.ModuleList(LateCrossAttention(d_vis) for _ in range(xattn_layers))
         if fusion == "late":
             self.mask = LateMask(d_vis, self.patch)
         elif fusion == "early":
@@ -119,7 +146,14 @@ class SmolDAM(nn.Module):
                 tokens = self.vision(pixel_values=px.to(next(self.vision.parameters()).dtype)).last_hidden_state
             if self.fusion == "late":
                 tokens = self.mask(tokens, mk)
-        vis = self.connector(tokens.float())                                    # [B*V, 64, D]
+        tokens = tokens.float()
+        if self.context == "xattn":
+            assert V == 2, "xattn needs the crop and the full frame"
+            x, ctx = tokens.unflatten(0, (B, V)).unbind(1)
+            for layer in self.xattn:
+                x = layer(x, ctx)
+            tokens, V = x.float(), 1
+        vis = self.connector(tokens)                                            # [B*V, 64, D]
         vis = vis + self.view_emb(torch.arange(V, device=vis.device).clamp(max=1)).repeat(B, 1)[:, None]
         return vis.view(B, V, vis.shape[1], -1)
 
