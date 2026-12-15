@@ -18,6 +18,7 @@ Mask fusion options (`fusion`):
 from __future__ import annotations
 
 import torch
+import torch.utils.checkpoint
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoModelForImageTextToText, AutoTokenizer
@@ -66,6 +67,9 @@ class SmolDAM(nn.Module):
             nn.init.zeros_(self.mask.bias)
             self._pending_mask = None
             self.vision.embeddings.patch_embedding.register_forward_hook(self._early_hook)
+            # gradients reach the mask conv through all frozen layers: recompute activations so batch 32 fits 16 GB
+            for layer in self.vision.encoder.layers:
+                layer.forward = self._checkpointed(layer.forward)
         elif fusion != "none":
             raise ValueError(fusion)
 
@@ -90,6 +94,14 @@ class SmolDAM(nn.Module):
         self.eos_id = self.tok.convert_tokens_to_ids("<end_of_utterance>")
 
     # ---- vision -------------------------------------------------------------------------------------------------
+    @staticmethod
+    def _checkpointed(fwd):
+        def run(*args, **kw):
+            if torch.is_grad_enabled():
+                return torch.utils.checkpoint.checkpoint(fwd, *args, use_reentrant=False, **kw)
+            return fwd(*args, **kw)
+        return run
+
     def _early_hook(self, module, inp, out):
         m = self._pending_mask
         return out if m is None else out + self.mask(m[:, None].to(self.mask.weight.dtype)).to(out.dtype)
