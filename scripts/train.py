@@ -30,7 +30,9 @@ ap.add_argument("--fusion", default="late", choices=["late", "early", "none"])
 ap.add_argument("--subsets", nargs="+", default=["COCOStuff", "LVIS", "OpenImages", "SAM", "Mapillary"])
 ap.add_argument("--base", default="HuggingFaceTB/SmolVLM-256M-Instruct")
 ap.add_argument("--lora-r", type=int, default=32)
-ap.add_argument("--context", default="concat", choices=["concat", "xattn"], help="how the full frame is used")
+ap.add_argument("--context", default="concat", choices=["concat", "xattn", "dam"], help="how the full frame is used")
+ap.add_argument("--train-encoder", action="store_true", help="fine-tune the vision encoder (early fusion only)")
+ap.add_argument("--lr-enc", type=float, default=1e-5, help="for the vision encoder")
 ap.add_argument("--no-full-view", action="store_true", help="focal crop only")
 ap.add_argument("--bs", type=int, default=32, help="total batch over all GPUs")
 ap.add_argument("--steps", type=int, default=20000)
@@ -71,13 +73,16 @@ dl = DataLoader(train_ds, a.bs // world, shuffle=sampler is None, sampler=sample
                 drop_last=True, persistent_workers=True, pin_memory=True)
 vdl = DataLoader(ObjectCaptions(val_rows, False, full), a.bs, num_workers=4, collate_fn=collate)
 
-model = SmolDAM(a.base, a.fusion, a.lora_r, context=a.context).cuda()
+model = SmolDAM(a.base, a.fusion, a.lora_r, context=a.context, train_encoder=a.train_encoder).cuda()
 NEW = ("mask", "view_emb", "xattn")   # modules that start from scratch: higher learning rate
 new = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith(NEW)]
-rest = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith(NEW)]
+rest = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith(NEW + ("vision.",))]
+enc = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("vision.")]
 if main:
-    print(f"trainable: new {sum(p.numel() for p in new) / 1e6:.2f}M, connector+LoRA {sum(p.numel() for p in rest) / 1e6:.2f}M")
-opt = torch.optim.AdamW([{"params": new, "lr": a.lr_new}, {"params": rest, "lr": a.lr}], weight_decay=0.01)
+    print(f"trainable: new {sum(p.numel() for p in new) / 1e6:.2f}M, connector+LoRA {sum(p.numel() for p in rest) / 1e6:.2f}M, "
+          f"encoder {sum(p.numel() for p in enc) / 1e6:.2f}M")
+opt = torch.optim.AdamW([{"params": new, "lr": a.lr_new}, {"params": rest, "lr": a.lr}]
+                        + ([{"params": enc, "lr": a.lr_enc}] if enc else []), weight_decay=0.01)
 base_lrs = [g["lr"] for g in opt.param_groups]
 scaler = torch.amp.GradScaler()
 # DDP copies rank 0's weights to every GPU and averages gradients; saving and evaluation use the plain `model`

@@ -98,13 +98,8 @@ del det, sam
 
 used = {}
 for run in a.runs:
-    cfg, w = json.load(open(f"{RUNS}/{run}/args.json")), weights(run)
-    used[run] = os.path.basename(w)
-    model = SmolDAM(cfg["base"], cfg["fusion"], cfg["lora_r"], context=cfg.get("context", "concat"))
-    sd = torch.load(w, map_location="cpu")
-    res = model.load_state_dict(sd, strict=False)
-    need = {n for n, p in model.named_parameters() if p.requires_grad}
-    assert not res.unexpected_keys and need <= set(sd), (res.unexpected_keys, need - set(sd))
+    used[run] = os.path.basename(weights(run))
+    model, cfg = SmolDAM.from_run(f"{RUNS}/{run}", used[run])
     model = model.cuda().eval()
     for o in objects:
         px, mk = make_views(*o["_"], full=not cfg.get("no_full_view", False))

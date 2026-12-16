@@ -13,9 +13,14 @@ Mask fusion options (`fusion`):
          and no gradient goes through the encoder (cheap to train).
   early  DAM style: a zero-initialised conv on the mask is added to the patch embeddings, so the encoder itself sees
          the mask. Gradients go through the frozen encoder (more memory) and its output depends on the mask.
+         With context="dam" this is the full Describe Anything layout: the full frame (+ its mask) goes through the
+         encoder first; the crop (+ its mask) goes through the same encoder weights, with a gated cross-attention to
+         the full frame's tokens after every layer. Only the crop's tokens reach the decoder.
   none   no mask (baseline; the focal crop alone says which object is meant).
 """
 from __future__ import annotations
+
+import json
 
 import torch
 import torch.utils.checkpoint
@@ -65,19 +70,24 @@ class LateCrossAttention(nn.Module):
 
 class SmolDAM(nn.Module):
     def __init__(self, base: str = BASE, fusion: str = "late", lora_r: int = 32, lora_alpha: int = 64,
-                 dtype=torch.float16, context: str = "concat", xattn_layers: int = 2):
+                 dtype=torch.float16, context: str = "concat", xattn_layers: int = 2, train_encoder: bool = False):
         """context: how the full frame reaches the decoder. concat = its own 64 tokens after the crop's;
-        xattn = only the crop's 64 tokens, which first cross-attend to the full frame."""
+        xattn = only the crop's 64 tokens, which first cross-attend to the full frame after the encoder;
+        dam = the same inside the encoder, after every layer (needs early fusion).
+        train_encoder: fine-tune the vision encoder as well (fp32 weights, run under autocast)."""
         super().__init__()
-        if context not in ("concat", "xattn"):
+        if context not in ("concat", "xattn", "dam"):
             raise ValueError(context)
+        if (context == "dam" or train_encoder) and fusion != "early":
+            raise ValueError("dam context and encoder training need early fusion")
         self.context = context
         vlm = AutoModelForImageTextToText.from_pretrained(base, dtype=torch.float32)
         self.tok = AutoTokenizer.from_pretrained(base)
         self.fusion = fusion
         vc = vlm.config.vision_config
         self.patch, self.img = vc.patch_size, vc.image_size
-        self.vision = vlm.model.vision_model.to(dtype).eval().requires_grad_(False)
+        self.vision = vlm.model.vision_model.to(torch.float32 if train_encoder else dtype).eval()
+        self.vision.requires_grad_(train_encoder)
         self.connector = vlm.model.connector                                       # trained (fp32 master)
         self.lm = vlm.model.text_model
         self.lm_head = vlm.lm_head
@@ -86,6 +96,9 @@ class SmolDAM(nn.Module):
         nn.init.zeros_(self.view_emb.weight)
         if context == "xattn":
             self.xattn = nn.ModuleList(LateCrossAttention(d_vis) for _ in range(xattn_layers))
+        if context == "dam":
+            self.xattn = nn.ModuleList(LateCrossAttention(d_vis) for _ in self.vision.encoder.layers)
+        self._ctx = None                                                            # full-frame tokens (dam)
         if fusion == "late":
             self.mask = LateMask(d_vis, self.patch)
         elif fusion == "early":
@@ -95,8 +108,8 @@ class SmolDAM(nn.Module):
             self._pending_mask = None
             self.vision.embeddings.patch_embedding.register_forward_hook(self._early_hook)
             # gradients reach the mask conv through all frozen layers: recompute activations so batch 32 fits 16 GB
-            for layer in self.vision.encoder.layers:
-                layer.forward = self._checkpointed(layer.forward)
+            for i, layer in enumerate(self.vision.encoder.layers):
+                layer.forward = self._wrap_layer(layer.forward, i)
         elif fusion != "none":
             raise ValueError(fusion)
 
@@ -121,13 +134,24 @@ class SmolDAM(nn.Module):
         self.eos_id = self.tok.convert_tokens_to_ids("<end_of_utterance>")
 
     # ---- vision -------------------------------------------------------------------------------------------------
-    @staticmethod
-    def _checkpointed(fwd):
-        def run(*args, **kw):
+    def _wrap_layer(self, fwd, i):
+        def body(ctx, h, *args, **kw):
+            h = fwd(h, *args, **kw)
+            return h if ctx is None else self.xattn[i](h, ctx).to(h.dtype)
+
+        def run(h, *args, **kw):
+            # ctx is passed in (not read inside body): the recomputation happens after self._ctx has changed
             if torch.is_grad_enabled():
-                return torch.utils.checkpoint.checkpoint(fwd, *args, use_reentrant=False, **kw)
-            return fwd(*args, **kw)
+                return torch.utils.checkpoint.checkpoint(body, self._ctx, h, *args, use_reentrant=False, **kw)
+            return body(self._ctx, h, *args, **kw)
         return run
+
+    def _encode_early(self, px, mk, ctx=None):
+        self._pending_mask, self._ctx = mk, ctx
+        try:
+            return self.vision(pixel_values=px.to(next(self.vision.parameters()).dtype)).last_hidden_state
+        finally:
+            self._pending_mask = self._ctx = None
 
     def _early_hook(self, module, inp, out):
         m = self._pending_mask
@@ -137,10 +161,12 @@ class SmolDAM(nn.Module):
         """pixels [B, V, 3, S, S] (SigLIP-normalised), masks [B, V, S, S] in {0,1} -> visual tokens [B, V, 64, D]."""
         B, V = pixels.shape[:2]
         px, mk = pixels.flatten(0, 1), masks.flatten(0, 1)
-        if self.fusion == "early":
-            self._pending_mask = mk
-            tokens = self.vision(pixel_values=px.to(next(self.vision.parameters()).dtype)).last_hidden_state
-            self._pending_mask = None
+        if self.context == "dam":
+            assert V == 2, "dam needs the crop and the full frame"
+            ctx = self._encode_early(pixels[:, 1], masks[:, 1])
+            tokens, V = self._encode_early(pixels[:, 0], masks[:, 0], ctx), 1
+        elif self.fusion == "early":
+            tokens = self._encode_early(px, mk)
         else:
             with torch.no_grad():
                 tokens = self.vision(pixel_values=px.to(next(self.vision.parameters()).dtype)).last_hidden_state
@@ -215,6 +241,18 @@ class SmolDAM(nn.Module):
                 break
         seq = torch.stack(gen, 1).tolist()
         return [self.tok.decode(s[:s.index(self.eos_id)] if self.eos_id in s else s).strip() for s in seq]
+
+    @classmethod
+    def from_run(cls, run_dir: str, weights: str = "weights_final.pt", **kw):
+        """Rebuild a trained model from its run folder (args.json + weights). Returns model, args."""
+        cfg = json.load(open(f"{run_dir}/args.json"))
+        model = cls(cfg["base"], cfg["fusion"], cfg["lora_r"], context=cfg.get("context", "concat"),
+                    train_encoder=cfg.get("train_encoder", False), **kw)
+        sd = torch.load(f"{run_dir}/{weights}", map_location="cpu")
+        res = model.load_state_dict(sd, strict=False)
+        need = {n for n, p in model.named_parameters() if p.requires_grad}
+        assert not res.unexpected_keys and need <= set(sd), (res.unexpected_keys, need - set(sd))
+        return model, cfg
 
     def trainable(self):
         return [p for p in self.parameters() if p.requires_grad]
