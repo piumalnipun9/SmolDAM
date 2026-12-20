@@ -12,7 +12,7 @@ Input per object: a focal crop (mask box plus context) and the full frame, 512 p
 Output: a 2 to 4 word phrase (colour + name), plus quoted text only when the model can read it.
 Every token's probability is available, so a caption confidence comes for free.
 
-`scripts/train.py` options:
+`scripts/train.py` options (`scripts/export_weights.py` converts a finished run to safetensors for release):
 
 | Option | Meaning |
 |---|---|
@@ -48,6 +48,18 @@ so its word scores are not comparable):
 | Invented or misread quoted text (of 2,102 objects) | 281 | 17 | **14** |
 
 Single runs, no seeds repeated. In H, text above token probability 0.7 was right in 96% of 50 captions.
+
+## Weights
+
+All seven runs (A to F and H) are on Hugging Face under the MIT licence:
+[`piumalnipun/SmolDAM`](https://huggingface.co/piumalnipun/SmolDAM). `H_dam_v3` is the best. Load one with
+`SmolDAM.from_hub("piumalnipun/SmolDAM", "H_dam_v3")`, or caption every object in your own photos:
+
+```bash
+python scripts/infer_images.py --images photo.jpg --runs H_dam_v3 --hub piumalnipun/SmolDAM --out out/
+```
+
+The captions are in the dataset [`piumalnipun/smoldam-captions`](https://huggingface.co/datasets/piumalnipun/smoldam-captions).
 
 ## Data
 
