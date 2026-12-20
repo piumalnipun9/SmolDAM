@@ -8,7 +8,6 @@ latest checkpoint. `conf` = geometric mean of the caption's token probabilities.
 import argparse
 import glob
 import json
-import math
 import os
 import re
 
@@ -18,6 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 from ultralytics import SAM, YOLO
 
 from smoldam.data.views import make_views
+from smoldam.infer import caption, whole_objects
 from smoldam.model import SmolDAM
 from smoldam.paths import RUNS
 
@@ -36,37 +36,11 @@ os.makedirs(a.out, exist_ok=True)
 COLORS = [(230, 60, 60), (40, 120, 240), (30, 170, 80), (240, 150, 20), (160, 60, 220), (0, 170, 190), (220, 60, 160)]
 
 
-def whole_objects(masks, thr):
-    """Indices of masks that are not mostly inside a bigger kept mask, in the original order."""
-    keep = []
-    for i in sorted(range(len(masks)), key=lambda i: -masks[i].sum()):
-        if masks[i].any() and all((masks[i] & masks[j]).sum() / masks[i].sum() < thr for j in keep):
-            keep.append(i)
-    return sorted(keep)
-
-
 def weights(run):
     final = f"{RUNS}/{run}/weights_final.pt"
     if os.path.exists(final):
         return final
     return max(glob.glob(f"{RUNS}/{run}/weights_*.pt"), key=lambda p: int(re.findall(r"_(\d+)\.pt", p)[0]))
-
-
-@torch.no_grad()
-def caption(model, px, mk, n=32):
-    emb, att, _ = model.build(model.encode(px, mk), None)
-    out, toks = model.lm(inputs_embeds=emb, attention_mask=att, use_cache=True), []
-    for _ in range(n):
-        p, t = model.lm_head(out.last_hidden_state[:, -1]).float().softmax(-1).max(-1)
-        if t.item() == model.eos_id:
-            break
-        toks.append((t.item(), p.item()))
-        att = torch.cat([att, att.new_ones(1, 1)], 1)
-        out = model.lm(inputs_embeds=model._embed(t[:, None]), attention_mask=att, past_key_values=out.past_key_values,
-                       use_cache=True)
-    conf = math.exp(sum(math.log(max(p, 1e-9)) for _, p in toks) / max(len(toks), 1))
-    return {"caption": model.tok.decode([t for t, _ in toks]).strip(), "conf": round(conf, 3),
-            "tokens": [[model.tok.decode([t]), round(p, 3)] for t, p in toks]}
 
 
 det, sam, objects = YOLO(a.det), SAM(a.sam), []
