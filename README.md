@@ -5,6 +5,14 @@ A small captioner that gives each tracked object in a scene one short phrase, su
 Walls, floors and ceilings are objects too. Inspired by [Describe Anything](https://arxiv.org/abs/2504.16072) (DAM)
 and SmolVLM.
 
+## Demo
+
+[![SmolDAM demo: YOLOE names next to SmolDAM captions](assets/demo_preview.jpg)](assets/demo.mp4)
+
+36 s (click to play): on seven held-out Mapillary street images, YOLOE's prompt-free class names (left) next to SmolDAM's
+captions with confidences (right), on the same SAM 2.1 masks. Quoted text is yellow when the model is sure and orange when it is
+not. The images were picked to show readable text and include one misread (AutoZone); see `assets/README.md` for the licence.
+
 ## Model
 
 SmolVLM-256M parts: SigLIP-B/16-512 vision tower, pixel-shuffle connector, SmolLM2-135M decoder with LoRA (r=32).
