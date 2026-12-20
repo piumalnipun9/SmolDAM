@@ -1,6 +1,6 @@
 """Caption every object in some images with several trained runs: YOLOE boxes -> SAM 2.1 masks -> SmolDAM captions.
 
-python scripts/infer_images.py --images a.jpg b.jpg --runs A_late C_early --out <dir> [--det yoloe.pt] [--conf 0.25]
+python scripts/infer_images.py --images a.jpg b.jpg --runs A_late C_early --out <dir> [--hub piumalnipun/SmolDAM] [--det yoloe.pt] [--conf 0.25]
 
 Writes <out>/captions.json and <out>/<image>_objects.jpg (numbered masks). A run without weights_final.pt uses its
 latest checkpoint. `conf` = geometric mean of the caption's token probabilities.
@@ -25,6 +25,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--images", nargs="+", required=True)
 ap.add_argument("--runs", nargs="+", required=True)
 ap.add_argument("--out", required=True)
+ap.add_argument("--hub", help="Hugging Face model repo that holds the runs (e.g. piumalnipun/SmolDAM); default: local runs/")
 ap.add_argument("--det", default="yoloe-26x-seg-pf.pt")
 ap.add_argument("--sam", default="sam2.1_l.pt")
 ap.add_argument("--conf", type=float, default=0.25)
@@ -98,8 +99,11 @@ del det, sam
 
 used = {}
 for run in a.runs:
-    used[run] = os.path.basename(weights(run))
-    model, cfg = SmolDAM.from_run(f"{RUNS}/{run}", used[run])
+    if a.hub:
+        used[run], (model, cfg) = a.hub, SmolDAM.from_hub(a.hub, run)
+    else:
+        used[run] = os.path.basename(weights(run))
+        model, cfg = SmolDAM.from_run(f"{RUNS}/{run}", used[run])
     model = model.cuda().eval()
     for o in objects:
         px, mk = make_views(*o["_"], full=not cfg.get("no_full_view", False))

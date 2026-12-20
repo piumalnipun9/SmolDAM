@@ -21,6 +21,7 @@ Mask fusion options (`fusion`):
 from __future__ import annotations
 
 import json
+import os
 
 import torch
 import torch.utils.checkpoint
@@ -243,16 +244,29 @@ class SmolDAM(nn.Module):
         return [self.tok.decode(s[:s.index(self.eos_id)] if self.eos_id in s else s).strip() for s in seq]
 
     @classmethod
-    def from_run(cls, run_dir: str, weights: str = "weights_final.pt", **kw):
-        """Rebuild a trained model from its run folder (args.json + weights). Returns model, args."""
+    def from_run(cls, run_dir: str, weights: str | None = None, **kw):
+        """Rebuild a trained model from its run folder (args.json + model.safetensors, or weights_final.pt from
+        training). Returns model, args."""
         cfg = json.load(open(f"{run_dir}/args.json"))
         model = cls(cfg["base"], cfg["fusion"], cfg["lora_r"], context=cfg.get("context", "concat"),
                     train_encoder=cfg.get("train_encoder", False), **kw)
-        sd = torch.load(f"{run_dir}/{weights}", map_location="cpu")
+        weights = weights or ("model.safetensors" if os.path.exists(f"{run_dir}/model.safetensors") else "weights_final.pt")
+        if weights.endswith(".safetensors"):
+            from safetensors.torch import load_file
+            sd = load_file(f"{run_dir}/{weights}")
+        else:
+            sd = torch.load(f"{run_dir}/{weights}", map_location="cpu")
         res = model.load_state_dict(sd, strict=False)
         need = {n for n, p in model.named_parameters() if p.requires_grad}
         assert not res.unexpected_keys and need <= set(sd), (res.unexpected_keys, need - set(sd))
         return model, cfg
+
+    @classmethod
+    def from_hub(cls, repo_id: str, run: str, revision: str | None = None, **kw):
+        """Download one run (a sub-folder such as "H_dam_v3") of a Hugging Face model repo and load it."""
+        from huggingface_hub import snapshot_download
+        folder = snapshot_download(repo_id, allow_patterns=[f"{run}/*"], revision=revision)
+        return cls.from_run(f"{folder}/{run}", **kw)
 
     def trainable(self):
         return [p for p in self.parameters() if p.requires_grad]
