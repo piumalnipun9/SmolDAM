@@ -9,6 +9,8 @@ and SmolVLM.
 
 [![SmolDAM demo: YOLOE names next to SmolDAM captions](assets/demo_preview.jpg)](assets/demo.mp4)
 
+https://github.com/user-attachments/assets/c263fb08-dfca-4768-9598-894129faad6b
+
 36 s (click to play): on seven held-out Mapillary street images, YOLOE's prompt-free class names (left) next to SmolDAM's
 captions with confidences (right), on the same SAM 2.1 masks. Quoted text is yellow when the model is sure and orange when it is
 not. The images were picked to show readable text and include one misread (AutoZone); see `assets/README.md` for the licence.
