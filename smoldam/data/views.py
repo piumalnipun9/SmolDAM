@@ -9,12 +9,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from pycocotools import mask as mask_utils
 
 S = 512
 
 
 def decode_mask(rle: dict, saved_hw) -> np.ndarray:
+    from pycocotools import mask as mask_utils   # only the training data needs it
     r = dict(rle)
     if isinstance(r["counts"], str):
         r["counts"] = r["counts"].encode()
