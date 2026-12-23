@@ -44,6 +44,9 @@ ap.add_argument("--eval-n", type=int, default=500)
 ap.add_argument("--workers", type=int, default=8, help="data workers per GPU")
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--resume", action="store_true", help="continue from <run>/last.pt if it exists")
+ap.add_argument("--init-from", help="run folder whose weights_final.pt start this run (fine-tune instead of starting new)")
+ap.add_argument("--hints", type=float, nargs=2, metavar=("P_TRUE", "P_WRONG"),
+                help="put a detector label in the prompt: the true one with P_TRUE, a wrong one with P_WRONG, none otherwise")
 ap.add_argument("--short-suffix", default="", help="read short_<subset><suffix>.jsonl targets")
 a = ap.parse_args()
 
@@ -67,11 +70,12 @@ val_rows = val_rows[:max(a.eval_n, 2000)]
 if main:
     print(f"train {len(train_rows)}  val {len(val_rows)}  gpus {world}", flush=True)
 full = not a.no_full_view
-train_ds = ObjectCaptions(train_rows, True, full)
+hints = tuple(a.hints) if a.hints else None
+train_ds = ObjectCaptions(train_rows, True, full, hints)
 sampler = DistributedSampler(train_ds, shuffle=True, seed=a.seed, drop_last=True) if world > 1 else None
 dl = DataLoader(train_ds, a.bs // world, shuffle=sampler is None, sampler=sampler, num_workers=a.workers, collate_fn=collate,
                 drop_last=True, persistent_workers=True, pin_memory=True)
-vdl = DataLoader(ObjectCaptions(val_rows, False, full), a.bs, num_workers=4, collate_fn=collate)
+vdl = DataLoader(ObjectCaptions(val_rows, False, full, hints), a.bs, num_workers=4, collate_fn=collate)
 
 model = SmolDAM(a.base, a.fusion, a.lora_r, context=a.context, train_encoder=a.train_encoder).cuda()
 NEW = ("mask", "view_emb", "xattn")   # modules that start from scratch: higher learning rate
@@ -111,13 +115,14 @@ def save_last(step):  # everything needed to resume; overwritten at every eval
 def evaluate(step):
     model.eval()
     losses, preds = [], []
-    for px, mk, tgt, ids in vdl:
+    for px, mk, tgt, ids, *hs in vdl:
         px, mk = px.cuda(non_blocking=True), mk.cuda(non_blocking=True)
+        hs = hs[0] if hs else [None] * len(ids)
         with torch.autocast("cuda", dtype=torch.float16):
-            losses.append(model(px, mk, tgt).item())
+            losses.append(model(px, mk, tgt, hs).item())
             if len(preds) < a.eval_n:
-                for i, p, t in zip(ids, model.generate(px, mk), tgt):
-                    preds.append({"id": i, "pred": p, "target": t})
+                for i, p, t, h in zip(ids, model.generate(px, mk, hints=hs), tgt, hs):
+                    preds.append({"id": i, "pred": p, "target": t, "hint": h})
     with open(f"{out}/preds_{step}.jsonl", "w") as f:
         f.writelines(json.dumps(p) + "\n" for p in preds)
     exact = sum(p["pred"].lower() == p["target"].lower() for p in preds) / len(preds)
@@ -125,6 +130,11 @@ def evaluate(step):
     return sum(losses) / len(losses), exact
 
 
+if a.init_from:
+    res = model.load_state_dict(torch.load(f"{a.init_from}/weights_final.pt", map_location="cpu"), strict=False)
+    assert not res.unexpected_keys, res.unexpected_keys
+    if main:
+        print(f"initialised from {a.init_from}", flush=True)
 log = open(f"{out}/log.jsonl", "a")
 step, t0, run_loss = 0, time.time(), 0.0
 if a.resume and os.path.exists(f"{out}/last.pt"):
@@ -142,10 +152,10 @@ while step < a.steps:
     if sampler is not None:
         sampler.set_epoch(epoch)
     epoch += 1
-    for px, mk, tgt, _ in dl:
+    for px, mk, tgt, _, *hs in dl:
         px, mk = px.cuda(non_blocking=True), mk.cuda(non_blocking=True)
         with torch.autocast("cuda", dtype=torch.float16):
-            loss = net(px, mk, tgt)
+            loss = net(px, mk, tgt, hs[0] if hs else None)
         scaler.scale(loss).backward()
         run_loss += loss.item()
         for g, b in zip(opt.param_groups, base_lrs):

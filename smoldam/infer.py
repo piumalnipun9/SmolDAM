@@ -16,10 +16,11 @@ def whole_objects(masks, thr: float = 0.8) -> list[int]:
 
 
 @torch.no_grad()
-def caption(model, px, mk, n: int = 32) -> dict:
+def caption(model, px, mk, n: int = 32, hint: str | None = None) -> dict:
     """Greedy caption of one object (px [1, V, 3, S, S], mk [1, V, S, S]) with the probability of every token.
-    conf = geometric mean of the token probabilities."""
-    emb, att, _ = model.build(model.encode(px, mk), None)
+    conf = geometric mean of the token probabilities.
+    hint: a detector label (e.g. from YOLOE) for models trained with hints."""
+    emb, att, _ = model.build(model.encode(px, mk), None, [hint])
     out, toks = model.lm(inputs_embeds=emb, attention_mask=att, use_cache=True), []
     for _ in range(n):
         p, t = model.lm_head(out.last_hidden_state[:, -1]).float().softmax(-1).max(-1)

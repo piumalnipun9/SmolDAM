@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import random
+import re
 
 import numpy as np
 import torch
@@ -55,6 +56,12 @@ def load_rows(subsets, split: str, min_mask_px: int = 64, suffix: str = ""):
     return rows
 
 
+def clean_label(c: str) -> str:
+    """Dataset category -> a detector-style label: 'car (automobile)' -> 'car', 'Traffic Sign (Front)' -> 'traffic sign'."""
+    c = re.sub(r"\s*\([^)]*\)", "", c).replace(" - ", " ").replace("_", " ")
+    return re.sub(r"\s+", " ", c).strip().lower()
+
+
 class PackedRows:
     """Rows kept as one JSON byte array plus offsets. A list of ~700k dicts gets copied page by page into every
     DataLoader worker (reference counts touch it); one numpy buffer stays shared."""
@@ -72,8 +79,22 @@ class PackedRows:
 
 
 class ObjectCaptions(Dataset):
-    def __init__(self, rows, train: bool = True, full_view: bool = True):
-        self.rows, self.train, self.full = PackedRows(rows), train, full_view
+    def __init__(self, rows, train: bool = True, full_view: bool = True, hints: tuple[float, float] | None = None):
+        """hints=(p_true, p_wrong): give the detector label of the object (its cleaned dataset category) with p_true,
+        a label of another object with p_wrong, nothing otherwise. Validation draws the same mix, fixed per object."""
+        self.rows, self.train, self.full, self.hints = PackedRows(rows), train, full_view, hints
+        if hints:
+            self.labels = sorted({clean_label(r["category"]) for r in map(self.rows.__getitem__, range(0, len(self.rows), 7))})
+
+    def hint_for(self, r):
+        rng = random if self.train else random.Random(r["id"])
+        u = rng.random()
+        if u < self.hints[0]:
+            return clean_label(r["category"])
+        if u < self.hints[0] + self.hints[1]:
+            true = clean_label(r["category"])
+            return next(l for l in (rng.choice(self.labels) for _ in range(20)) if l != true)
+        return None
 
     def __len__(self):
         return len(self.rows)
@@ -84,9 +105,12 @@ class ObjectCaptions(Dataset):
         m = decode_mask(r["mask_rle"], r["saved_hw"])
         ctx = random.uniform(0.15, 0.5) if self.train else 0.3   # no flips: they would mirror any text
         px, mk = make_views(img, m, ctx, self.full)
+        if self.hints:
+            return px, mk, r["short"], r["id"], self.hint_for(r)
         return px, mk, r["short"], r["id"]
 
 
 def collate(batch):
-    px, mk, tgt, ids = zip(*batch)
-    return torch.stack(px), torch.stack(mk), list(tgt), list(ids)
+    """(pixels, masks, targets, ids), plus the hints when the dataset gives them."""
+    cols = list(zip(*batch))
+    return (torch.stack(cols[0]), torch.stack(cols[1]), *map(list, cols[2:]))

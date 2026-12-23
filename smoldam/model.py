@@ -188,25 +188,38 @@ class SmolDAM(nn.Module):
     def _embed(self, ids):
         return self.lm.get_input_embeddings()(ids)
 
-    def build(self, vis, targets: list[str] | None):
+    def _post(self, hint: str | None) -> list[int]:
+        """Question after the images; with a detector label the prompt names it (a hint, which may be wrong)."""
+        text = PROMPT if not hint else f"{PROMPT} Detector label: {hint}."
+        return self.tok(f"{text}<end_of_utterance>\nAssistant:", add_special_tokens=False).input_ids
+
+    def build(self, vis, targets: list[str] | None, hints: list[str | None] | None = None):
         """Sequence = pre + per view (<fake><global-img> 64 tokens <fake>) + post (+ target + eos).
+        `hints`: optional detector label per object, written into post (left-padded, the padding is masked out).
         Returns embeds, attention mask, labels."""
         B, V, dev = vis.shape[0], vis.shape[1], vis.device
         tgt = [self.tok(" " + t, add_special_tokens=False).input_ids + [self.eos_id] for t in targets] if targets else [[]] * B
         L = max(map(len, tgt))
+        posts = [self._post(h) for h in (hints or [None] * B)]
+        P = max(map(len, posts))
+        pad = self.tok.pad_token_id or 0
+        post_ids = torch.tensor([[pad] * (P - len(p)) + p for p in posts], device=dev)
+        post_att = torch.tensor([[0] * (P - len(p)) + [1] * len(p) for p in posts], device=dev)
         pre = self._embed(torch.tensor(self.pre_ids, device=dev))[None].expand(B, -1, -1)
-        post = self._embed(torch.tensor(self.post_ids, device=dev))[None].expand(B, -1, -1)
+        post = self._embed(post_ids)
         op = self._embed(torch.tensor(self.open_ids, device=dev))[None].expand(B, -1, -1)
         cl = self._embed(torch.tensor(self.close_ids, device=dev))[None].expand(B, -1, -1)
         parts = [pre]
         for v in range(V):
             parts += [op, vis[:, v].to(pre.dtype), cl]
+        n_pre = sum(x.shape[1] for x in parts)
         parts.append(post)
-        n_ctx = sum(x.shape[1] for x in parts)
+        n_ctx = n_pre + P
         att = torch.ones(B, n_ctx + L, dtype=torch.long, device=dev)
+        att[:, n_pre:n_ctx] = post_att
         labels = None
         if targets:
-            ids = torch.full((B, L), self.tok.pad_token_id or 0, device=dev)
+            ids = torch.full((B, L), pad, device=dev)
             labels = torch.full((B, n_ctx + L), -100, device=dev)
             for i, t in enumerate(tgt):                                          # right padding
                 ids[i, :len(t)] = torch.tensor(t, device=dev)
@@ -215,18 +228,18 @@ class SmolDAM(nn.Module):
             parts.append(self._embed(ids))
         return torch.cat(parts, 1), att, labels
 
-    def forward(self, pixels, masks, targets: list[str]):
+    def forward(self, pixels, masks, targets: list[str], hints=None):
         vis = self.encode(pixels, masks)
-        emb, att, labels = self.build(vis, targets)
+        emb, att, labels = self.build(vis, targets, hints)
         h = self.lm(inputs_embeds=emb, attention_mask=att).last_hidden_state
         logits = self.lm_head(h[:, :-1]).float()
         return F.cross_entropy(logits.flatten(0, 1), labels[:, 1:].flatten(), ignore_index=-100)
 
     @torch.no_grad()
-    def generate(self, pixels, masks, max_new_tokens: int = 24) -> list[str]:
+    def generate(self, pixels, masks, max_new_tokens: int = 24, hints=None) -> list[str]:
         """Greedy decoding with a KV cache."""
         vis = self.encode(pixels, masks)
-        emb, att, _ = self.build(vis, None)
+        emb, att, _ = self.build(vis, None, hints)
         out = self.lm(inputs_embeds=emb, attention_mask=att, use_cache=True)
         past, B = out.past_key_values, emb.shape[0]
         nxt = self.lm_head(out.last_hidden_state[:, -1]).argmax(-1)
