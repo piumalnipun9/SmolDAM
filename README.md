@@ -59,6 +59,22 @@ so its word scores are not comparable):
 
 Single runs, no seeds repeated. In H, text above token probability 0.7 was right in 96% of 50 captions.
 
+**Detector label as a hint (run I_hint_h).** H trained for 6,000 more steps with the object's dataset category in the prompt half of
+the time, a wrong one a quarter of the time, none otherwise (`--hints 0.5 0.25 --init-from`). Same 1,500 objects:
+
+| | Same name as the target |
+|---|---|
+| H | 71.7% |
+| I_hint_h, no label | 71.9% |
+| I_hint_h, the right category | **86.6%** |
+| I_hint_h, a random wrong category | 70.7% |
+| I_hint_h, YOLOE-26l's own label (838 objects have one) | 69.7% |
+
+It ignores labels that are plainly wrong, but follows YOLOE's plausible mistakes (duck -> penguin). YOLOE's label is the target's name in only 42% of the
+cases (synonyms such as couch / sofa count as different). With YOLOE's labels I_hint_h is 2.0 points below H (95% interval 0.3 to
+3.8), so H stays the model to use. Reproduce: `scripts/label_yoloe.py`, then `scripts/eval_captions.py H_dam_v3 I_hint_h I_hint_h:true
+I_hint_h:wrong I_hint_h:yoloe`.
+
 ## Weights
 
 All seven runs (A to F and H) are on Hugging Face under the MIT licence:

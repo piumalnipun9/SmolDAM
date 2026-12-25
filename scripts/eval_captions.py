@@ -2,9 +2,13 @@
 
 Text counts as supported if it appears in DAM's long description (ignoring case); anything else is invented or misread.
 Name = last word of the phrase before any "with ..." / quoted part, compared with the target's.
-python scripts/eval_captions.py E_xattn F_xattn_v3 H_dam_v3 [--others 1500]  -> runs/compare/<run>.jsonl + summary
+A run trained with detector labels can be given one: <run>:true (the object's dataset category), <run>:wrong (another
+object's category, the same one for every run), <run>:yoloe (runs/compare/labels_yoloe*.json, scripts/label_yoloe.py).
+python scripts/eval_captions.py H_dam_v3 I_hint_h I_hint_h:true I_hint_h:wrong [--others 1500]
+  -> runs/compare/<run>[_<hint>].jsonl + summary
 """
 import argparse
+import glob
 import json
 import math
 import os
@@ -15,7 +19,7 @@ from collections import Counter
 import torch
 from torch.utils.data import DataLoader
 
-from smoldam.data.dataset import ObjectCaptions, collate, load_rows
+from smoldam.data.dataset import ObjectCaptions, collate, clean_label, load_rows
 from smoldam.model import SmolDAM
 from smoldam.paths import DATA, RUNS
 
@@ -23,6 +27,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("runs", nargs="+")
 ap.add_argument("--others", type=int, default=1500)
 ap.add_argument("--bs", type=int, default=32)
+ap.add_argument("--workers", type=int, default=10)
+ap.add_argument("--reuse", action="store_true", help="use runs/compare/<run>.jsonl where it exists (runs done in parallel)")
 a = ap.parse_args()
 SUBS = ["COCOStuff", "LVIS", "OpenImages", "SAM", "Mapillary"]
 Q = re.compile(r'"([^"]+)"')
@@ -37,8 +43,8 @@ long = {r["id"]: r["caption_long"] for s in SUBS for r in map(json.loads, open(f
 
 
 @torch.no_grad()
-def generate(m, px, mk, n=32):
-    emb, att, _ = m.build(m.encode(px, mk), None)
+def generate(m, px, mk, hints=None, n=32):
+    emb, att, _ = m.build(m.encode(px, mk), None, hints)
     out, T, P = m.lm(inputs_embeds=emb, attention_mask=att, use_cache=True), [], []
     done = torch.zeros(len(emb), dtype=torch.bool, device=emb.device)
     for _ in range(n):
@@ -71,26 +77,43 @@ def supported(q, i):
     return f" {' '.join(words(q))} " in f" {' '.join(words(long[i]))} "
 
 
-score = {}
-for run in a.runs:
-    m, cfg = SmolDAM.from_run(f"{RUNS}/{run}")
+def predict(folder, mode, given):
+    """Captions of all objects by one run; given: {id: detector label}."""
+    m, cfg = SmolDAM.from_run(f"{RUNS}/{folder}")
+    if mode and not cfg.get("hints"):
+        raise SystemExit(f"{folder} was not trained with detector labels")
     m = m.cuda().eval()
     recs = []
     for px, mk, tgt, oid in DataLoader(ObjectCaptions(rows, False, not cfg.get("no_full_view", False)), a.bs,
-                                       num_workers=10, collate_fn=collate):
+                                       num_workers=a.workers, collate_fn=collate):
         with torch.autocast("cuda", dtype=torch.float16):
-            T, P = generate(m, px.cuda(), mk.cuda())
+            T, P = generate(m, px.cuda(), mk.cuda(), [given.get(i) for i in oid])
         for s, p, t, i in zip(T, P, tgt, oid):
             k = s.index(m.eos_id) if m.eos_id in s else len(s)
             pred = m.tok.decode(s[:k]).strip()
-            recs.append({"id": i, "target": t, "pred": pred, "had_text": i in had,
+            recs.append({"id": i, "target": t, "pred": pred, "hint": given.get(i), "had_text": i in had,
                          "conf": round(math.exp(sum(math.log(max(x, 1e-9)) for x in p[:k]) / max(k, 1)), 4),
                          "tokens": [[m.tok.decode([x]), round(y, 4)] for x, y in zip(s[:k], p[:k])],
                          "text_ok": [supported(q, i) for q in Q.findall(pred)]})
-    with open(f"{RUNS}/compare/{run}.jsonl", "w") as f:
-        f.writelines(json.dumps(r) + "\n" for r in recs)
-    del m
-    torch.cuda.empty_cache()
+    return recs
+
+
+score = {}
+label = {r["id"]: clean_label(r["category"]) for r in rows}
+pick = random.Random(1)
+wrong = {i: pick.choice([x for x in pick.choices(list(label.values()), k=50) if x and x != label[i]]) for i in label}
+for run in a.runs:
+    folder, _, mode = run.partition(":")
+    given = {"": {}, "true": label, "wrong": wrong}[mode] if mode != "yoloe" else \
+        {i: x for f in glob.glob(f"{RUNS}/compare/labels_yoloe*.json") for i, x in json.load(open(f)).items()}
+    file = f"{RUNS}/compare/{run.replace(':', '_')}.jsonl"
+    if a.reuse and os.path.exists(file):
+        recs = [json.loads(x) for x in open(file)]
+        assert {r["id"] for r in recs} == ids, f"{file}: other objects"
+    else:
+        recs = predict(folder, mode, given)
+        with open(file, "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in recs)
     o = [r for r in recs if not r["had_text"]]
     n = len(o)
     same = [name(r["pred"]) == name(r["target"]) for r in o]
@@ -98,6 +121,11 @@ for run in a.runs:
     order = sorted(range(n), key=lambda j: o[j]["conf"])
     fifths = [order[k * n // 5:(k + 1) * n // 5] for k in range(5)]
     q = [x for r in recs for x in r["text_ok"]]
+    if mode:
+        h = [r for r in o if r.get("hint")]
+        print(f"{run}: {len(h)} of {n} have a label; it is the target's name in "
+              f"{sum(name(r['hint']) == name(r['target']) for r in h) / len(h):.3f}, the caption's in "
+              f"{sum(name(r['hint']) == name(r['pred']) for r in h) / len(h):.3f}")
     print(f"{run}: n={n} name {sum(same) / n:.3f} F1 {sum(score[run]['f1']) / n:.3f} "
           f"zero overlap {sum(x == 0 for x in score[run]['f1']) / n:.3f} "
           f"exact {sum(r['pred'].lower() == r['target'].lower() for r in o) / n:.3f} "
